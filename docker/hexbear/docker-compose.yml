@@ -1,0 +1,134 @@
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "50m"
+    max-file: "4"
+
+services:
+  proxy:
+    image: nginx:1-alpine
+    ports:
+      - "1236:1236"
+      - "8536:8536"
+      - "3000:3000"
+    volumes:
+      - ./nginx.internal.conf:/etc/nginx/nginx.conf:ro
+      - /opt/app/nginx-error.log:/log/nginx-error.log:rw
+    restart: always
+    hostname: proxy
+    depends_on:
+      - pictrs
+      - lemmy-ui
+    logging: *default-logging
+
+  certbot:
+    image: certbot/certbot:latest
+    hostname: certbot
+    volumes:
+      - /opt/app/certbot/www/:/var/www/certbot/:rw
+      - /opt/app/certbot/conf/:/etc/letsencrypt/:rw
+
+  lemmy:
+    build:
+      context: ../../
+      dockerfile: docker/Dockerfile
+      args:
+        RUST_RELEASE_MODE: release
+    # this hostname is used in nginx reverse proxy and also for lemmy ui to connect to the backend, do not change
+    hostname: lemmy
+    ports:
+      # prometheus metrics available at the path /metrics on port 10002 by default
+      # enable prometheus metrics by setting the CARGO_BUILD_FEATURES build arg above to "prometheus-metrics"
+      - "10002:10002"
+    restart: always
+    environment:
+      - RUST_LOG="info,lemmy_server=info,lemmy_api=info,lemmy_api_common=info,lemmy_api_crud=info,lemmy_apub=info,lemmy_db_schema=info,lemmy_db_views=info,lemmy_db_views_actor=info,lemmy_db_views_moderator=info,lemmy_routes=info,lemmy_utils=info,lemmy_websocket=info"
+      - RUST_BACKTRACE=full
+    volumes:
+      - ./lemmy.hjson:/config/config.hjson
+    depends_on:
+      - pictrs
+    logging: *default-logging
+
+
+  lemmy-ui:
+    build:
+     context: ../../../lemmy-ui
+     dockerfile: Dockerfile
+    environment:
+      # this needs to match the hostname defined in the lemmy service
+      - LEMMY_UI_LEMMY_INTERNAL_HOST=lemmy:8536
+      # set the outside hostname here
+      - LEMMY_UI_LEMMY_EXTERNAL_HOST=hexbear.net
+      - LEMMY_UI_HTTPS=true
+      - LEMMY_UI_DEBUG=false
+      - NODE_ENV=production
+    volumes:
+      - ./extra_themes:/app/extra_themes
+    depends_on:
+      - lemmy
+    hostname: lemmy-ui
+    restart: unless-stopped
+    logging: *default-logging
+    init: true
+    deploy:
+      replicas: 3
+    labels:
+      autoheal-app: true
+
+  pictrs:
+    image: asonix/pictrs:0.5.16
+    # this needs to match the pictrs url in lemmy.hjson
+    hostname: pictrs
+    environment:
+      - PICTRS_OPENTELEMETRY_URL=http://otel:4137
+      - PICTRS__TRACING__LOGGING__TARGETS=info
+      - RUST_BACKTRACE=full
+      - PICTRS__MEDIA__VIDEO_CODEC=vp9
+      - PICTRS__MEDIA__ANIMATION__MAX_WIDTH=1280
+      - PICTRS__MEDIA__ANIMATION__MAX_HEIGHT=720
+      - PICTRS__MEDIA__ANIMATION__MAX_AREA=922000
+      - PICTRS__MEDIA__ANIMATION__MAX_FRAME_COUNT=10000
+      - PICTRS__UPGRADE__CONCURRENCY=512
+    user: 991:991
+    volumes:
+      - ../../../pictrs:/mnt
+    restart: always
+    logging: *default-logging
+
+  autoheal:
+    deploy:
+      replicas: 1
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: autoheal-app
+      AUTOHEAL_START_PERIOD: 15
+      AUTOHEAL_ONLY_MONITOR_RUNNING: true
+    image: willfarrell/autoheal:latest
+    network_mode: none
+    restart: always
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  anubis:
+    image: ghcr.io/techarohq/anubis:latest
+    environment:
+      BIND: ":8924"
+      DIFFICULTY: "4"
+      METRICS_BIND: ":9090"
+      SERVE_ROBOTS_TXT: "true"
+      TARGET: "http://lemmy-ui:1234"
+      POLICY_FNAME: "/data/botPolicy.yaml"
+      OG_PASSTHROUGH: false
+      OG_EXPIRY_TIME: "24h"
+      CUSTOM_REAL_IP_HEADER: "X-Forwarded-For"
+    healthcheck:
+      test: ["CMD", "anubis", "--healthcheck"]
+      interval: 5s
+      timeout: 30s
+      retries: 5
+      start_period: 500ms
+    volumes:
+      - "./anubis/:/data/:rw"
+    restart: always
